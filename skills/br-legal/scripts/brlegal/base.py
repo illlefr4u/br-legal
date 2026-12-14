@@ -1,6 +1,7 @@
 """Shared read-only I/O and conservative error reporting."""
 
 import logging
+import os
 import re
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
@@ -11,6 +12,36 @@ from lxml import html
 
 class SourceError(ValueError):
     """A source or requested input cannot support the requested conclusion."""
+
+
+SOURCES = {
+    "planalto": "Planalto",
+    "djen": "DJEN",
+    "datajud": "DataJud",
+    "cjf": "CJF",
+    "trf3": "TRF3",
+    "trf4": "TRF4",
+    "tjsp": "TJSP",
+    "tjdft": "TJDFT",
+}
+UNAVAILABLE_ENV = "BRLEGAL_UNAVAILABLE_SOURCES"
+
+
+def unavailable_sources():
+    entries = [e.strip() for e in os.environ.get(UNAVAILABLE_ENV, "").split(",")]
+    entries = [e for e in entries if e]
+    unknown = [e for e in entries if e not in SOURCES]
+    if unknown:
+        raise SourceError(f"Unknown source in {UNAVAILABLE_ENV}: {', '.join(unknown)}")
+    return frozenset(entries)
+
+
+def require_source(key):
+    if key in unavailable_sources():
+        raise SourceError(
+            f"{SOURCES[key]} does not accept connections from this server's location. "
+            "Run br-legal locally for this source: https://github.com/illlefr4u/br-legal"
+        )
 
 
 def stamp():

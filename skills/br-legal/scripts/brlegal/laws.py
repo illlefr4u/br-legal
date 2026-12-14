@@ -3,7 +3,7 @@
 import re
 from urllib.parse import urlsplit
 
-from .base import SourceError, clean, decode, request, stamp, tree
+from .base import SourceError, clean, decode, request, require_source, stamp, tree
 
 ORIGIN = "https://www.planalto.gov.br/ccivil_03/"
 PATHS = {
@@ -130,6 +130,7 @@ def read_article(document: str, article: str) -> dict:
         part = (
             "adct" if document.strip().lower() == "adct" or document.lower().endswith("#adct") else "cf"
         )
+    require_source("planalto")
     text = parse_article(request(url), article, part=part)
     return {
         "source": url + ("#adct" if part == "adct" else ""),

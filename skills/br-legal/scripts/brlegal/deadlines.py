@@ -3,7 +3,7 @@
 import re
 from datetime import date, timedelta
 
-from .base import SourceError, clean, request, stamp, tree
+from .base import SourceError, clean, request, require_source, stamp, tree
 from .laws import resolve
 
 TRF4 = "https://www.trf4.jus.br/trf4/controlador.php?acao=calendario_feriados_listar&selOrgao=1&ano="
@@ -53,6 +53,7 @@ def court_calendar(year: int) -> dict:
     """Fetch the TRF4 appellate calendar, excluding local first-instance courts. Verify exceptional acts separately."""
     if not 1900 <= year <= 9998:
         raise SourceError("Calendar year outside supported range.")
+    require_source("trf4")
     url = TRF4 + str(year)
     days = trf4_dates(request(url), year)
     return {

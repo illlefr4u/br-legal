@@ -5,7 +5,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
-from .base import SourceError, clean, request, stamp, tree
+from .base import SourceError, clean, request, require_source, stamp, tree
 
 DJEN = "https://comunicaapi.pje.jus.br/api/v1/comunicacao"
 WIKI = "https://datajud-wiki.cnj.jus.br/api-publica/"
@@ -164,6 +164,7 @@ def djen(number: str, court: str, max_pages: int = 5, include_text: bool = False
     n, court = validate_case(number, court)
     if not 1 <= max_pages <= 10:
         raise SourceError("max_pages must be between 1 and 10.")
+    require_source("djen")
 
     def fetch(page):
         return checked_json(
@@ -236,6 +237,7 @@ def datajud(number: str, court: str) -> dict:
         raise SourceError(
             "Use the court portal. This DataJud adapter does not cover the requested tribunal."
         )
+    require_source("datajud")
     key = os.getenv("DATAJUD_API_KEY")
     if not key:
         key = public_access_key(request(WIKI + "acesso/"))

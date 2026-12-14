@@ -1,6 +1,17 @@
 """Contracts use invented fixtures, never copies of case files."""
 
+import importlib.util
+import io
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+
+import httpx
+import playwright.sync_api
 import pytest
+from brlegal import base, deadlines, dockets, laws, research
 from brlegal.base import SourceError
 from brlegal.deadlines import calculate, trf4_dates
 from brlegal.dockets import collect_notices, extract_events, validate_case
@@ -193,3 +204,288 @@ def test_ruling_is_not_a_quotation_from_a_lower_court():
     assert "negar" in result["disposition_excerpt"] and "Deferir" not in result["disposition_excerpt"]
     assert result["review_divergence"]
     assert not digest("RELATÓRIO\nO juízo decidiu deferir.")["disposition_excerpt"]
+
+
+ENV = "BRLEGAL_UNAVAILABLE_SOURCES"
+LABELS = {
+    "planalto": "Planalto",
+    "djen": "DJEN",
+    "datajud": "DataJud",
+    "cjf": "CJF",
+    "trf3": "TRF3",
+    "trf4": "TRF4",
+    "tjsp": "TJSP",
+    "tjdft": "TJDFT",
+}
+COURT_SOURCES = {
+    **{court: "cjf" for court in ("STF", "STJ", "TNU", "TRF1", "TRF2", "TRF3", "TRF5", "TRF6")},
+    "TRF4": "trf4",
+    "TJSP": "tjsp",
+    "TJDFT": "tjdft",
+}
+TRF3_URL = research.TRF3 + "123456789"
+TRF4_URL = research.TRF4 + "download_inteiro_teor&id_jurisprudencia=4100000000123"
+BROWSER_BUSY = "Server busy: another browser search is running. Try again shortly."
+
+
+@pytest.fixture(autouse=True)
+def every_source_available(monkeypatch):
+    """Start from a host where no source is listed, whatever the shell exports."""
+    monkeypatch.delenv(ENV, raising=False)
+
+
+def unreachable(key):
+    return (
+        f"{LABELS[key]} does not accept connections from this server's location. "
+        "Run br-legal locally for this source: https://github.com/illlefr4u/br-legal"
+    )
+
+
+@pytest.fixture
+def offline(monkeypatch):
+    """Any HTTP request or browser session fails the test."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("network access")
+
+    for module in (laws, dockets, deadlines, research):
+        monkeypatch.setattr(module, "request", refuse)
+    monkeypatch.setattr(research, "_browser_search", refuse)
+    monkeypatch.setattr(httpx.Client, "send", refuse)
+    monkeypatch.setattr(playwright.sync_api, "sync_playwright", refuse)
+
+
+def test_unavailable_sources_come_from_the_environment(monkeypatch):
+    monkeypatch.delenv(ENV, raising=False)
+    assert base.unavailable_sources() == frozenset()
+    for empty in ("", " ", " , ,"):
+        monkeypatch.setenv(ENV, empty)
+        assert base.unavailable_sources() == frozenset()
+    monkeypatch.setenv(ENV, " djen,cjf , tjdft,djen,")
+    assert base.unavailable_sources() == frozenset({"djen", "cjf", "tjdft"})
+    monkeypatch.setenv(ENV, ",".join(LABELS))
+    assert base.unavailable_sources() == frozenset(LABELS)
+    for value, key in [("djen,nope", "nope"), ("DJEN", "DJEN"), ("cjf;djen", "cjf;djen")]:
+        monkeypatch.setenv(ENV, value)
+        with pytest.raises(SourceError) as err:
+            base.unavailable_sources()
+        assert key in str(err.value) and ENV in str(err.value)
+
+
+SOURCE_CALLS = [
+    ("planalto", lambda: laws.read_article("cpc", "219")),
+    ("djen", lambda: dockets.djen(fake_number(), "TRF4")),
+    ("datajud", lambda: dockets.datajud(fake_number(), "TRF4")),
+    ("trf4", lambda: deadlines.court_calendar(2026)),
+    ("trf3", lambda: research.read_decision(TRF3_URL)),
+    ("trf4", lambda: research.read_decision(TRF4_URL)),
+]
+
+
+@pytest.mark.parametrize(
+    "key,call",
+    SOURCE_CALLS,
+    ids=["read_article", "djen", "datajud", "court_calendar", "trf3_decision", "trf4_decision"],
+)
+def test_listed_source_fails_at_once_without_network(monkeypatch, offline, key, call):
+    monkeypatch.setenv(ENV, key)
+    started = time.monotonic()
+    with pytest.raises(SourceError) as err:
+        call()
+    assert str(err.value) == unreachable(key)
+    assert time.monotonic() - started < 1
+
+
+@pytest.mark.parametrize("court", sorted(COURT_SOURCES))
+def test_each_court_search_needs_its_own_source(monkeypatch, offline, court):
+    key = COURT_SOURCES[court]
+    monkeypatch.setenv(ENV, key)
+    with pytest.raises(SourceError) as err:
+        research.find_cases("prazo recursal", court)
+    assert str(err.value) == unreachable(key)
+
+    def found(*args):
+        return 1, [{"excerpt": "Ementa.", "source": "https://www.trf4.jus.br/"}]
+
+    monkeypatch.setattr(research, "_browser_search", found)
+    monkeypatch.setattr(research, "_district", found)
+    monkeypatch.setenv(ENV, ",".join(k for k in LABELS if k != key))
+    assert research.find_cases("prazo recursal", court)["status"] == "index_only"
+
+
+def test_decision_source_follows_the_validated_url(monkeypatch, offline):
+    page = "<p>PODER JUDICIÁRIO</p><p>Processo 0000001-23.2023.4.03.0000</p><p>Voto.</p>"
+    monkeypatch.setattr(research, "request", lambda url: page.encode())
+    monkeypatch.setenv(ENV, "trf4")
+    assert research.read_decision(TRF3_URL)["source"] == TRF3_URL
+    monkeypatch.setenv(ENV, "trf3")
+    assert research.read_decision(TRF4_URL)["source"] == TRF4_URL
+
+
+def test_offline_tools_ignore_unavailable_sources(monkeypatch, offline):
+    monkeypatch.setenv(ENV, ",".join(LABELS))
+    assert laws.procedure("civil_deadlines")["sources"]
+    assert calculate("2026-02-06", 1, "published", calendar())["due"] == "2026-02-09"
+
+
+class Chromium:
+    def __init__(self, fail):
+        self.fail = fail
+
+    def launch(self, **options):
+        if self.fail:
+            raise playwright.sync_api.Error("launch failed")
+        return self
+
+    def new_page(self, **options):
+        return self
+
+    def set_default_timeout(self, ms):
+        pass
+
+    def close(self):
+        pass
+
+
+class Sessions:
+    """Stands in for sync_playwright and counts sessions open at the same time."""
+
+    def __init__(self, fail=False):
+        self.chromium = Chromium(fail)
+        self.count = self.active = self.peak = 0
+        self.guard = threading.Lock()
+
+    def __call__(self):
+        return self
+
+    def __enter__(self):
+        with self.guard:
+            self.count += 1
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        return self
+
+    def __exit__(self, *exc):
+        with self.guard:
+            self.active -= 1
+        return False
+
+
+def attempt(results):
+    """Run one browser search for STJ and record how it ended."""
+    try:
+        research._browser_search("prazo", "STJ", 1)
+        results.append("searched")
+    except SourceError as exc:
+        results.append(str(exc))
+
+
+def test_concurrent_browser_searches_open_one_session(monkeypatch):
+    sessions = Sessions()
+    monkeypatch.setattr(playwright.sync_api, "sync_playwright", sessions)
+
+    def search(page, query, court, limit):
+        time.sleep(0.5)
+        return 0, []
+
+    monkeypatch.setattr(research, "_search_cjf", search)
+    results = []
+    gate = threading.Barrier(3)
+
+    def run():
+        gate.wait(5)
+        attempt(results)
+
+    threads = [threading.Thread(target=run) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert sorted(results) == sorted(["searched", BROWSER_BUSY, BROWSER_BUSY])
+    assert (sessions.count, sessions.peak) == (1, 1)
+
+
+def test_a_second_browser_search_is_refused_at_once(monkeypatch):
+    sessions = Sessions()
+    monkeypatch.setattr(playwright.sync_api, "sync_playwright", sessions)
+
+    def search(page, query, court, limit):
+        time.sleep(1.0)
+        return 0, []
+
+    monkeypatch.setattr(research, "_search_cjf", search)
+    first = threading.Thread(target=research._browser_search, args=("prazo", "STJ", 1))
+    first.start()
+    deadline = time.monotonic() + 5
+    while not sessions.active and time.monotonic() < deadline:
+        time.sleep(0.01)
+    try:
+        started = time.monotonic()
+        with pytest.raises(SourceError) as err:
+            research._browser_search("prazo", "STJ", 1)
+        waited = time.monotonic() - started
+        result = research.find_cases("prazo recursal", "STJ")
+    finally:
+        first.join(5)
+    assert str(err.value) == BROWSER_BUSY
+    assert waited < 0.5
+    assert (result["status"], result["reason"]) == ("unavailable", BROWSER_BUSY)
+    assert sessions.count == 1
+
+
+def test_browser_failure_releases_the_lock(monkeypatch):
+    monkeypatch.setattr(playwright.sync_api, "sync_playwright", Sessions(fail=True))
+    for _ in range(2):
+        with pytest.raises(SourceError) as err:
+            research._browser_search("prazo", "STJ", 1)
+        assert str(err.value).startswith("Browser or court page unavailable.")
+
+
+def load_script(name):
+    path = Path(__file__).resolve().parents[1] / "skills/br-legal/scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"br_legal_{name}_script", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+cli = load_script("run")
+
+
+def test_cli_refuses_an_unknown_source_key(monkeypatch, capsys):
+    monkeypatch.setenv(ENV, "djen,nope")
+    monkeypatch.setattr(sys, "argv", ["run.py", "list"])
+    assert cli.main() == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "nope" in json.loads(out.err)["error"]
+
+
+def test_cli_reports_a_listed_source(monkeypatch, capsys, offline):
+    monkeypatch.setenv(ENV, "planalto")
+    monkeypatch.setattr(sys, "argv", ["run.py", "read_article"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"document": "cpc", "article": "219"}'))
+    assert cli.main() == 2
+    assert json.loads(capsys.readouterr().err) == {"error": unreachable("planalto")}
+
+
+class TimedChromium(Chromium):
+    """Records every per-step timeout the browser search sets."""
+
+    def __init__(self):
+        super().__init__(fail=False)
+        self.timeouts = []
+
+    def set_default_timeout(self, ms):
+        self.timeouts.append(ms)
+
+
+def test_browser_steps_wait_for_slow_court_pages(monkeypatch):
+    # TRF4 assets load in about 15 s from outside Brazil.
+    sessions = Sessions()
+    sessions.chromium = TimedChromium()
+    monkeypatch.setattr(playwright.sync_api, "sync_playwright", sessions)
+    monkeypatch.setattr(research, "_search_cjf", lambda page, query, court, limit: (0, []))
+    assert research._browser_search("prazo", "STJ", 1) == (0, [])
+    assert sessions.chromium.timeouts == [research.BROWSER_STEP_TIMEOUT_MS]
+    assert research.BROWSER_STEP_TIMEOUT_MS == 30000

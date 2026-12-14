@@ -1,6 +1,6 @@
 [project]
 name = "br-legal-local"
-version = "0.1.0"
+version = "0.2.0"
 description = "Source-based research on Brazilian law and public court records"
 requires-python = ">=3.11"
 dependencies = [

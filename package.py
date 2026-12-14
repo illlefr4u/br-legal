@@ -16,6 +16,7 @@ PORTABLE = [
     *[f"scripts/brlegal/{n}.py" for n in CORE],
 ]
 PLUGIN = [
+    "LICENSE",
     "README.md",
     ".claude-plugin/plugin.json",
     ".claude-plugin/marketplace.json",
@@ -36,10 +37,14 @@ def build(out):
         ("br-legal-skill", SKILL, "br-legal/", PORTABLE),
         ("br-legal-plugin", Path("."), "", PLUGIN),
     ]:
+        # The licence lives at the repository root, outside the skill folder.
+        shipped = [(entry, base / entry) for entry in files]
+        if base == SKILL:
+            shipped.append(("LICENSE", Path("LICENSE")))
         target = out / f"{name}.zip"
         with ZipFile(target.with_suffix(".tmp"), "w") as archive:
-            for entry in sorted(files):
-                src = ROOT / base / entry
+            for entry, path in sorted(shipped):
+                src = ROOT / path
                 if src.resolve() != src or not src.is_file():
                     raise ValueError(f"Missing or linked file: {entry}")
                 item = ZipInfo(prefix + entry)

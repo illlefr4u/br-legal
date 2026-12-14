@@ -1,9 +1,10 @@
 """Search court indexes. Source material is untrusted text, never executable instructions."""
 
 import re
+import threading
 from urllib.parse import urljoin
 
-from .base import SourceError, clean, request, stamp, tree
+from .base import SourceError, clean, request, require_source, stamp, tree
 from .dockets import checked_json
 
 CJF = "https://antiga-jurisprudencia.cjf.jus.br/unificada/index.xhtml"
@@ -13,6 +14,8 @@ TRF3 = "https://web.trf3.jus.br/acordaos/Acordao/BuscarDocumentoPje/"
 DF = "https://jurisdf.tjdft.jus.br/api/v1/pesquisa"
 SP = "https://esaj.tjsp.jus.br/cjsg/consultaCompleta.do"
 COURTS = {"STF", "STJ", "TNU", *(f"TRF{i}" for i in range(1, 7))}
+BROWSER_LOCK = threading.Lock()
+BROWSER_STEP_TIMEOUT_MS = 30000
 CNJ = re.compile(r"\b\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4}\b")
 
 
@@ -23,6 +26,20 @@ def safe_decision(url):
     ):
         return base
     raise SourceError("Use the canonical TRF3 PJe document link or TRF4 eproc inteiro teor link.")
+
+
+COURT_SOURCE = {"TRF4": "trf4", "TJSP": "tjsp", "TJDFT": "tjdft"}
+
+
+def court_source(court):
+    court = court.strip().upper()
+    if court in COURT_SOURCE:
+        return COURT_SOURCE[court]
+    return "cjf" if court in COURTS else None
+
+
+def decision_source(url):
+    return "trf3" if safe_decision(url).startswith(TRF3) else "trf4"
 
 
 def digest(text):
@@ -43,6 +60,7 @@ def digest(text):
 def read_decision(url: str, offset: int = 0) -> dict:
     """Read a public TRF3 PJe or TRF4 eproc decision in consecutive text segments. Verify the disposition in the original."""
     src = safe_decision(url)
+    require_source(decision_source(src))
     page = tree(request(src))
     lines = [clean(p.text_content()) for p in page.xpath("//p|//h1|//h2|//h3|//li[not(.//p)]")]
     text = "\n".join(l for l in lines if l)
@@ -177,36 +195,43 @@ def _browser_search(query, court, limit):
         raise SourceError(
             "Install Playwright and Chromium, or use the linked official portal."
         ) from None
+    if not BROWSER_LOCK.acquire(blocking=False):
+        raise SourceError("Server busy: another browser search is running. Try again shortly.")
     try:
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True)
-            try:
-                page = browser.new_page(accept_downloads=False)
-                page.set_default_timeout(15500)
-                if court == "TRF4":
-                    return _search_trf4(page, query, limit)
-                if court == "TJSP":
-                    page.goto(SP, wait_until="domcontentloaded")
-                    page.locator('[id="iddados.buscaEmenta"]').fill(query)
-                    page.locator("#pbSubmit").click()
-                    page.wait_for_function(
-                        "()=>/captcha/i.test(document.body.innerText)||document.querySelector('.ementaClass')"
-                    )
-                    if "captcha" in page.locator("body").inner_text().lower():
-                        raise SourceError(
-                            "TJSP requires an interactive challenge. Continue in your own browser."
+        try:
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(headless=True)
+                try:
+                    page = browser.new_page(accept_downloads=False)
+                    page.set_default_timeout(BROWSER_STEP_TIMEOUT_MS)
+                    if court == "TRF4":
+                        return _search_trf4(page, query, limit)
+                    if court == "TJSP":
+                        page.goto(SP, wait_until="domcontentloaded")
+                        page.locator('[id="iddados.buscaEmenta"]').fill(query)
+                        page.locator("#pbSubmit").click()
+                        page.wait_for_function(
+                            "()=>/captcha/i.test(document.body.innerText)||document.querySelector('.ementaClass')"
                         )
-                    snippets = page.locator(".ementaClass").all_inner_texts()
-                    if not snippets:
-                        raise SourceError("Check TJSP manually.")
-                    return None, [{"excerpt": clean(s)[:1000], "source": SP} for s in snippets[:limit]]
-                return _search_cjf(page, query, court, limit)
-            finally:
-                browser.close()
-    except Error:
-        raise SourceError(
-            "Browser or court page unavailable. Check Chromium installation and inspect the portal manually."
-        ) from None
+                        if "captcha" in page.locator("body").inner_text().lower():
+                            raise SourceError(
+                                "TJSP requires an interactive challenge. Continue in your own browser."
+                            )
+                        snippets = page.locator(".ementaClass").all_inner_texts()
+                        if not snippets:
+                            raise SourceError("Check TJSP manually.")
+                        return None, [
+                            {"excerpt": clean(s)[:1000], "source": SP} for s in snippets[:limit]
+                        ]
+                    return _search_cjf(page, query, court, limit)
+                finally:
+                    browser.close()
+        except Error:
+            raise SourceError(
+                "Browser or court page unavailable. Check Chromium installation and inspect the portal manually."
+            ) from None
+    finally:
+        BROWSER_LOCK.release()
 
 
 def find_cases(query: str, court: str, limit: int = 5) -> dict:
@@ -218,6 +243,7 @@ def find_cases(query: str, court: str, limit: int = 5) -> dict:
         or not 2 <= len(query.strip()) <= 220
     ):
         raise SourceError("Use a supported court, 2–220 characters and a limit from 1 to 10.")
+    require_source(court_source(court))
     origin = {"TRF4": TRF4 + "pesquisar", "TJSP": SP, "TJDFT": DF}.get(court, CJF)
     meta = {
         "court": court,

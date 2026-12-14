@@ -5,11 +5,16 @@ import inspect
 import json
 import sys
 
-from brlegal.base import SourceError
+from brlegal.base import SourceError, unavailable_sources
 from brlegal.tools import TOOLS
 
 
 def main():
+    try:
+        unavailable_sources()
+    except SourceError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tool", choices=["list", *TOOLS])
     args = parser.parse_args()
