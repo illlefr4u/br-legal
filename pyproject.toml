@@ -1,0 +1,25 @@
+[project]
+name = "br-legal-local"
+version = "0.1.0"
+description = "Source-based research on Brazilian law and public court records"
+requires-python = ">=3.11"
+dependencies = [
+  "mcp==2.3.0",
+  "lxml>=5.3,<7",
+  "httpx>=0.28,<1",
+  "playwright==1.66.0",
+  "uvicorn>=0.32,<1",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "pyyaml>=6", "ruff>=0.11"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["skills/br-legal/scripts"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 104

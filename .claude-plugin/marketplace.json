@@ -1,0 +1,14 @@
+{
+  "name": "br-legal",
+  "description": "Brazilian legal research plugin and MCP server.",
+  "owner": {
+    "name": "illlefr4u"
+  },
+  "plugins": [
+    {
+      "name": "br-legal",
+      "source": "./",
+      "description": "Official Brazilian legal research sources and civil procedure tools."
+    }
+  ]
+}
